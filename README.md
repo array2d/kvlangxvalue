@@ -1,6 +1,6 @@
 # kvlangxvalue
 
-**kvlangxvalue** defines how programs store and read typed values in [KVSpace](https://github.com/array2d/kvspace). It provides a C library, public headers, and [kvi](kvi/), a command-line tool with an interactive browser. All three work independently of the KVLang compiler and runtime.
+**kvlangxvalue** defines how programs store and read typed values in [KVSpace](https://github.com/array2d/kvspace). The same C11 implementation works as a header-only library or a shared library. [kvi](kvi/) uses the shared library for its command-line tools and interactive browser. Neither mode requires the KVLang compiler or runtime.
 
 ## Build and install
 
@@ -61,14 +61,33 @@ A compact array occupies one xvalue. Reshaping it preserves the element type, el
 
 ## Use the C library
 
-Add the installation prefix to `CMAKE_PREFIX_PATH` when configuring your project. Link your target to the exported library.
+### Header-only
+
+Define `KVLANG_XVALUE_IMPLEMENTATION` in exactly one C source file before including the header.
+
+```c
+#define KVLANG_XVALUE_IMPLEMENTATION
+#include <kvlangxvalue/kvlangxvalue.h>
+```
+
+Include the header without the macro in all other source files. Link only KVSpace. To try this mode with [the standalone test](tests/test_header_only.c), run the following commands after installing KVSpace.
+
+```sh
+cc -std=c11 -Iinclude -I"$prefix/include" tests/test_header_only.c \
+  -L"$prefix/lib/kvspace" -Wl,-rpath,"$prefix/lib/kvspace" -lkvspace -o build/header_only
+build/header_only
+```
+
+### Shared library
+
+The [C wrapper](src/kvlangxvalue.c) defines the macro for the shared library. In your application, include the header without defining the macro. Add the installation prefix to `CMAKE_PREFIX_PATH` when configuring your project. Link your target to the exported library.
 
 ```cmake
 find_package(kvlangxvalue CONFIG REQUIRED)
 target_link_libraries(app PRIVATE kvlangxvalue::kvlang_xvalue)
 ```
 
-Include [kvlangxvalue.h](include/kvlangxvalue/kvlangxvalue.h) for constructors, attributes, and array operations. For a single-file build, define `KVLANG_XVALUE_IMPLEMENTATION` before including that header in exactly one translation unit and link against KVSpace.
+Both modes expose the same [constructors, attributes, and array operations](include/kvlangxvalue/kvlangxvalue.h). The `wire` test compares the bytes produced by the two builds.
 
 The other public headers cover [character encoding](include/kvlangxvalue/char_codec.h), [coordinates and parameter references](include/kvlangxvalue/key.h), and [type matching](include/kvlangxvalue/langtype.h).
 

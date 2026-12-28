@@ -6,14 +6,19 @@ foreach(name xvalue codec coord)
 endforeach()
 
 add_executable(test_header_only test_header_only.c)
-target_include_directories(test_header_only PRIVATE
-    "${PROJECT_SOURCE_DIR}/include" "${KVLANG_KVSPACE_INCLUDE_DIRECTORY}")
-target_link_libraries(test_header_only PRIVATE "${KVLANG_KVSPACE_LIBRARY_PATH}")
+add_executable(xvalue_wire_header xvalue_wire_golden.c)
+target_compile_definitions(xvalue_wire_header PRIVATE KVLANG_XVALUE_IMPLEMENTATION)
+foreach(target test_header_only xvalue_wire_header)
+    target_include_directories(${target} PRIVATE
+        "${PROJECT_SOURCE_DIR}/include" "${KVLANG_KVSPACE_INCLUDE_DIRECTORY}")
+    target_link_libraries(${target} PRIVATE "${KVLANG_KVSPACE_LIBRARY_PATH}")
+endforeach()
 add_test(NAME header_only COMMAND test_header_only)
 
 add_executable(xvalue_wire_golden xvalue_wire_golden.c)
 target_link_libraries(xvalue_wire_golden PRIVATE kvlang_xvalue)
-add_test(NAME wire COMMAND xvalue_wire_golden)
+add_test(NAME wire COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/compare_wire_golden.sh"
+    "$<TARGET_FILE:xvalue_wire_golden>" "$<TARGET_FILE:xvalue_wire_header>")
 
 if(KVLANG_XVALUE_BUILD_KVI)
     add_test(NAME cli COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/cli_test.sh"
