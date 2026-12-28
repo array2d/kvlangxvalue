@@ -13,7 +13,8 @@ jobs:
           set -euo pipefail
           version=$(python3 -c 'import json; print(json.load(open("deps.json"))["kvspace"])')
           git clone --depth 1 --branch "$version" https://github.com/array2d/kvspace.git "$RUNNER_TEMP/kvspace"
-          grep -F "kvspace.git?tag=$version#$(git -C "$RUNNER_TEMP/kvspace" rev-parse HEAD)" kvi/Cargo.lock
+          grep -F "kvspace.git?tag=$version#$(git -C "$RUNNER_TEMP/kvspace" rev-parse HEAD)" Cargo.lock
+          grep -F "kvspace.git@$version#subdirectory=bindings/py" bindings/py/pyproject.toml
           "$RUNNER_TEMP/kvspace/ci/deps.sh"
           cmake -S "$RUNNER_TEMP/kvspace" -B "$RUNNER_TEMP/kvspace/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_INSTALL_LIBDIR=lib
           cmake --build "$RUNNER_TEMP/kvspace/build" --parallel
@@ -28,5 +29,19 @@ jobs:
           ctest --test-dir build --output-on-failure
           cmake --install build --prefix "$RUNNER_TEMP/prefix"
           sh tests/cli_test.sh "$RUNNER_TEMP/prefix/bin/kvi" "$RUNNER_TEMP/installed.shm"
-      - name: Run the installed library tutorials
-        run: python3 tutorial/test.py --prefix "$RUNNER_TEMP/prefix"
+      - name: Test the Rust binding and kvi
+        run: |
+          set -euo pipefail
+          library="$RUNNER_TEMP/prefix/lib"
+          export RUSTFLAGS="-Lnative=$library -Lnative=$library/kvspace -C link-arg=-Wl,-rpath,$library -C link-arg=-Wl,-rpath,$library/kvspace"
+          cargo test --workspace --locked
+      - name: Install Python bindings and verify all six tutorials
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/python"
+          python="$RUNNER_TEMP/python/bin/python"
+          "$python" -m pip install --no-deps "$RUNNER_TEMP/kvspace/bindings/py" ./bindings/py
+          "$python" -m pip check
+          export KVLANGXVALUE_LIBRARY_DIRECTORY="$RUNNER_TEMP/prefix/lib"
+          "$python" bindings/py/tests/test_values.py
+          "$python" tutorial/test.py --prefix "$RUNNER_TEMP/prefix"

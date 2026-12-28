@@ -1,0 +1,13 @@
+[package]
+name = "kvlangxvalue"
+version = "0.1.1"
+edition = "2021"
+license = "MIT"
+description = "Typed KVLang values on KVSpace shared memory"
+
+[dependencies]
+kvspace = { git = "https://github.com/array2d/kvspace.git", tag = "v0.3.46" }
+
+[[example]]
+name = "typed_values"
+path = "../../tutorial/04_rust.rs"

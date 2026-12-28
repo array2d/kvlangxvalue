@@ -61,6 +61,23 @@ static int value_ok(const uint8_t *v, uint64_t total, uint64_t body_len,
     return 1;
 }
 
+static void test_binding_attributes(void) {
+    const char *types[] = {"int64", "[]char/utf8", "[2,3]float32", "index"};
+    uint8_t encoded[256];
+    CHECK(kvlangXvalueEncodeAttributes("", NULL, 0) == -EINVAL, "typed record requires langtype");
+    for (unsigned index = 0; index < sizeof types / sizeof types[0]; ++index) {
+        const char *type = types[index];
+        uint8_t *wire = kvlangXvalueNewT(store, next_key(), NULL, 24, type);
+        int length = kvlangXvalueEncodeAttributes(type, NULL, 0);
+        CHECK(wire && length > 0 && length <= sizeof encoded, "measure attributes");
+        if (!wire || length <= 0 || length > sizeof encoded) continue;
+        CHECK(kvlangXvalueEncodeAttributes(type, encoded, length - 1) == -ENOSPC, "short attribute buffer");
+        CHECK(kvlangXvalueEncodeAttributes(type, encoded, length) == length, "encode attributes");
+        CHECK(wire_total(wire) == KVSPACE_XVALUE_HEAD_LEN + 24 + length &&
+              !memcmp(encoded, kvspaceXvalueHeadAttrs(wire), length), "match C constructor bytes");
+    }
+}
+
 static void test_scalar(void) {
     uint8_t raw[8] = {0x2a, 0, 0, 0, 0, 0, 0, 0};
     uint8_t *wire = kvlangXvalueNewT(store, next_key(), raw, 8, "int64");
@@ -404,6 +421,7 @@ int main(void) {
     }
 
     test_const_language();
+    test_binding_attributes();
     test_scalar();
     test_slack();
     test_tensor();
