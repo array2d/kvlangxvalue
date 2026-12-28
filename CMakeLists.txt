@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(kvlangxvalue LANGUAGES C)
 
-option(KVLANG_XVALUE_BUILD_KVI "Build the kvi command and terminal viewer" ON)
+option(KVLANG_XVALUE_BUILD_KVI "Build the kvi editor and command-line tools" ON)
 set(KVLANG_KVSPACE_INCLUDE_DIRECTORY "" CACHE PATH "KVSpace include directory")
 set(KVLANG_KVSPACE_LIB_DIRECTORY "" CACHE PATH "KVSpace library directory")
 if(NOT EXISTS "${KVLANG_KVSPACE_INCLUDE_DIRECTORY}/kvspace/kvspace_xvalue.h")

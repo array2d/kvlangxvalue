@@ -45,3 +45,24 @@ jobs:
           export KVLANGXVALUE_LIBRARY_DIRECTORY="$RUNNER_TEMP/prefix/lib"
           "$python" bindings/py/tests/test_values.py
           "$python" tutorial/test.py --prefix "$RUNNER_TEMP/prefix"
+      - name: Package and test the relocatable editor
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/prefix"
+          version=$("$prefix/bin/kvi" --version | cut -d ' ' -f 2)
+          platform=$(printf '%s' "$RUNNER_OS" | tr '[:upper:]' '[:lower:]')
+          package="kvi-v$version-$platform-$(uname -m)"
+          mkdir -p "$package/bin" "$package/lib"
+          cp "$prefix/bin/kvi" "$package/bin/"
+          cp "$prefix"/lib/libkvlang_xvalue.* "$package/lib/"
+          cp -R "$prefix/lib/kvspace" "$package/lib/"
+          cp README.md LICENSE "$package/"
+          tar -czf "$package.tar.gz" "$package"
+          tar -xzf "$package.tar.gz" -C "$RUNNER_TEMP"
+          python3 tests/terminal.py "$RUNNER_TEMP/$package/bin/kvi"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: kvi-${{ runner.os }}-${{ runner.arch }}
+          path: kvi-v*.tar.gz
+          if-no-files-found: error

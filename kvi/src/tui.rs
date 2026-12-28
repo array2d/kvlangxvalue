@@ -1,662 +1,649 @@
-use crate::store::{self, Store};
-use std::collections::HashSet;
-use std::io::{self, Read, Write};
-use std::process::Command;
-use std::thread::sleep;
-use std::time::Duration;
+use crate::editor::{visible, Editor};
+use crate::store::{self, Failure, Outcome};
+use crossterm::{
+    cursor::{Hide, MoveTo, Show},
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers,
+    },
+    execute, queue,
+    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use kvlangxvalue::{decode_text, Store};
+use std::io::{self, Write};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
-const ESCAPE: char = '\u{1b}';
-const DIVIDER: char = '│';
-const HEAD_COLUMN_WIDTH: usize = 20;
-const ATTR_COLUMN_WIDTH: usize = 20;
-const COLUMN_GAP: usize = 1;
+const RESET: &str = "\x1b[0m";
+const TITLE: &str = "\x1b[1;38;5;159;48;5;24m";
+const BAR: &str = "\x1b[38;5;254;48;5;237m";
+const ACTIVE: &str = "\x1b[1;38;5;16;48;5;80m";
+const MUTED: &str = "\x1b[38;5;245m";
+const ACCENT: &str = "\x1b[1;38;5;80m";
+const NOTICE: &str = "\x1b[38;5;215m";
 
-struct Row {
-    key: String,
-    name: String,
-    depth: usize,
-    is_directory: bool,
-}
-
-struct Panes {
-    summary: Vec<String>,
-    head: Vec<String>,
-    body: Vec<String>,
-    attributes: Vec<String>,
-}
-
-struct Terminal {
-    active: bool,
-}
-
-impl Terminal {
-    fn enter() -> io::Result<Terminal> {
-        stty(&["raw", "-echo", "min", "0", "time", "1"])?;
-        let mut output = io::stdout();
-        write!(output, "{ESCAPE}[?1049h{ESCAPE}[?25l{ESCAPE}[2J")?;
-        output.flush()?;
-        Ok(Terminal { active: true })
-    }
-
-    fn size() -> (usize, usize) {
-        if let Some(size) = size_from_command("stty", &["size"]) {
-            return size;
-        }
-        let rows = size_from_command("tput", &["lines"]).map(|size| size.0);
-        let columns = size_from_command("tput", &["cols"]).map(|size| size.0);
-        let rows = rows.or_else(|| env_number("LINES")).unwrap_or(24);
-        let columns = columns.or_else(|| env_number("COLUMNS")).unwrap_or(80);
-        (rows, columns)
-    }
-}
+struct Terminal;
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        let mut output = io::stdout();
-        let _ = write!(output, "{ESCAPE}[?25h{ESCAPE}[?1049l");
-        let _ = output.flush();
-        let _ = stty(&["sane"]);
+        let _ = execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            LeaveAlternateScreen,
+            Show
+        );
+        let _ = terminal::disable_raw_mode();
     }
 }
 
-fn size_from_command(command: &str, arguments: &[&str]) -> Option<(usize, usize)> {
-    let output = Command::new(command).args(arguments).output().ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut parts = text.split_whitespace();
-    let first = parts.next()?.parse().ok()?;
-    let second = parts.next().and_then(|value| value.parse().ok());
-    Some((first, second.unwrap_or(first)))
-}
-
-fn env_number(name: &str) -> Option<usize> {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
-}
-
-fn stty(arguments: &[&str]) -> io::Result<()> {
-    let status = Command::new("stty").args(arguments).status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other("stty failed"))
-    }
-}
-
-pub fn run(store: &Store, data_source_name: &str) -> i32 {
-    let terminal = match Terminal::enter() {
-        Ok(terminal) => terminal,
-        Err(error) => {
-            eprintln!("kvi: cannot enter terminal mode: {error}");
-            return 1;
-        }
-    };
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        event_loop(store, data_source_name)
-    }));
-    drop(terminal);
-    result.unwrap_or(1)
-}
-
-fn event_loop(store: &Store, data_source_name: &str) -> i32 {
-    let mut expanded: HashSet<String> = HashSet::new();
-    expanded.insert("/".to_string());
-    let mut selected: usize = 0;
-    let mut status = String::new();
-    let mut body_cross_line = false;
-    let mut key_pane_percent: usize = 40;
-    let mut maximize_key_pane = false;
-    let mut input = [0u8; 16];
+pub fn run(store: &Store, path: &str) -> Outcome<()> {
+    let mut session = Session::new(store, path)?;
+    terminal::enable_raw_mode()?;
+    let _terminal = Terminal;
+    let mut output = io::stdout().lock();
+    execute!(output, EnterAlternateScreen, EnableBracketedPaste, Hide)?;
     loop {
-        let rows = flatten(store, &expanded);
-        if selected >= rows.len() {
-            selected = rows.len().saturating_sub(1);
-        }
-        draw(
-            store,
-            data_source_name,
-            &rows,
-            selected,
-            &status,
-            body_cross_line,
-            if maximize_key_pane {
-                100
-            } else {
-                key_pane_percent
-            },
-        );
-        let Ok(count) = io::stdin().read(&mut input) else {
-            return 1;
-        };
-        if count == 0 {
-            sleep(Duration::from_millis(10));
+        let (columns, rows) = terminal::size()?;
+        session.draw(&mut output, columns as usize, rows as usize)?;
+        let input = event::read()?;
+        if matches!(input, Event::Resize(..)) {
             continue;
         }
-        for key in parse_keys(&input[..count]) {
-            match key {
-                Key::Quit => return 0,
-                Key::Down => {
-                    if selected + 1 < rows.len() {
-                        selected += 1;
-                    }
-                }
-                Key::Up => selected = selected.saturating_sub(1),
-                Key::Top => selected = 0,
-                Key::Bottom => selected = rows.len().saturating_sub(1),
-                Key::Expand => {
-                    if let Some(row) = rows.get(selected) {
-                        if row.is_directory {
-                            expanded.insert(row.key.clone());
-                        }
-                    }
-                }
-                Key::Collapse => {
-                    if let Some(row) = rows.get(selected) {
-                        if row.is_directory && expanded.contains(&row.key) {
-                            expanded.remove(&row.key);
-                        } else if let Some(parent) = parent_directory(&row.key) {
-                            if let Some(index) = rows.iter().position(|entry| entry.key == parent) {
-                                selected = index;
-                            }
-                        }
-                    }
-                }
-
-                Key::Toggle => {
-                    if let Some(row) = rows.get(selected) {
-                        if row.is_directory {
-                            if expanded.contains(&row.key) {
-                                expanded.remove(&row.key);
-                            } else {
-                                expanded.insert(row.key.clone());
-                            }
-                        } else {
-                            status = row.key.clone();
-                        }
-                    }
-                }
-                Key::ToggleBody => {
-                    body_cross_line = !body_cross_line;
-                    status = if body_cross_line {
-                        "body: cross-line".to_string()
-                    } else {
-                        "body: column".to_string()
-                    };
-                }
-                Key::ToggleMaximize => {
-                    maximize_key_pane = !maximize_key_pane;
-                    status = if maximize_key_pane {
-                        "key pane: full width".to_string()
-                    } else {
-                        "key pane: split".to_string()
-                    };
-                }
-                Key::GrowKeyPane => {
-                    key_pane_percent = (key_pane_percent + 5).min(80);
-                }
-                Key::ShrinkKeyPane => {
-                    key_pane_percent = key_pane_percent.saturating_sub(5).max(20);
-                }
-                Key::Refresh => status = "refreshed".to_string(),
-                Key::Other => {}
-            }
+        session.message.clear();
+        let action = match input {
+            Event::Key(key) if key.kind != KeyEventKind::Release => session.press(key),
+            Event::Paste(text) => session.paste(&text),
+            _ => continue,
+        };
+        match action {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => session.message = error.message,
         }
     }
 }
 
-fn flatten(store: &Store, expanded: &HashSet<String>) -> Vec<Row> {
-    let mut rows = Vec::new();
-    collect(store, expanded, "/", "/", 0, &mut rows);
-    rows
-}
-
-fn collect(
-    store: &Store,
-    expanded: &HashSet<String>,
-    directory: &str,
-    name: &str,
-    depth: usize,
-    rows: &mut Vec<Row>,
-) {
-    rows.push(Row {
-        key: directory.to_string(),
-        name: crate::store::display_member(name),
-        depth,
-        is_directory: true,
-    });
-    if !expanded.contains(directory) {
-        return;
-    }
-    let children = match store::list(store, directory) {
-        Ok(children) => children,
-        Err(_) => return,
-    };
-    for child in children {
-        let key = format!("{directory}{child}");
-        if is_directory_name(&child) {
-            collect(store, expanded, &key, &child, depth + 1, rows);
-        } else {
-            rows.push(Row {
-                key,
-                name: crate::store::display_member(&child),
-                depth: depth + 1,
-                is_directory: false,
-            });
-        }
-    }
-}
-
-fn is_directory_name(name: &str) -> bool {
-    name.ends_with('/')
-}
-
-fn parent_directory(key: &str) -> Option<String> {
-    let stripped = key.trim_end_matches('/');
-    stripped
-        .rfind('/')
-        .map(|index| stripped[..=index].to_string())
-}
-
-fn draw(
-    store: &Store,
-    data_source_name: &str,
-    rows: &[Row],
+struct Browser {
+    directory: String,
+    names: Vec<String>,
     selected: usize,
-    status: &str,
-    body_cross_line: bool,
-    key_pane_percent: usize,
-) {
-    let (height, width) = Terminal::size();
-    let maximize_key_pane = key_pane_percent == 100;
-    let left_width = if maximize_key_pane {
-        width
-    } else {
-        (width * key_pane_percent / 100).clamp(20, width.saturating_sub(24).max(20))
-    };
-    let right_width = width.saturating_sub(left_width + 1).max(1);
-    let panes = rows
-        .get(selected)
-        .map(|row| build_panes(store, row))
-        .unwrap_or(Panes {
-            summary: Vec::new(),
-            head: Vec::new(),
-            body: Vec::new(),
-            attributes: Vec::new(),
-        });
-    let cross_line = body_cross_line;
-    let mut screen = String::new();
-    screen.push_str(&format!(
-        "{ESCAPE}[H{ESCAPE}[2J{ESCAPE}[1;1H{ESCAPE}[7mkvi  {data_source_name}{ESCAPE}[0m"
-    ));
-    let content_height = height.saturating_sub(2);
-    for index in 0..content_height {
-        let row_number = index + 2;
-        let key_text = rows.get(index).map(row_text).unwrap_or_default();
-        let key_text = fit(&key_text, left_width);
-        if index == selected {
-            screen.push_str(&format!(
-                "{ESCAPE}[{row_number};1H{ESCAPE}[7m{}{ESCAPE}[0m",
-                pad(&key_text, left_width)
-            ));
-        } else if let Some(row) = rows.get(index) {
-            let text = pad(&key_text, left_width);
-            if row.is_directory {
-                screen.push_str(&format!(
-                    "{ESCAPE}[{row_number};1H{ESCAPE}[1m{text}{ESCAPE}[0m"
-                ));
-            } else {
-                screen.push_str(&format!("{ESCAPE}[{row_number};1H{text}"));
-            }
-        }
-        if maximize_key_pane {
-            continue;
-        }
-        screen.push_str(&format!(
-            "{ESCAPE}[{row_number};{}H{DIVIDER}",
-            left_width + 1
-        ));
-        if cross_line {
-            draw_cross_line(
-                &mut screen,
-                &panes,
-                index,
-                row_number,
-                left_width + 2,
-                right_width,
-            );
-        } else {
-            draw_columns(
-                &mut screen,
-                &panes,
-                index,
-                row_number,
-                left_width + 2,
-                right_width,
-            );
-        }
+    preview: Vec<String>,
+}
+
+impl Browser {
+    fn open(store: &Store, directory: &str, highlight: &str) -> Outcome<Self> {
+        let names = store::list(store, directory)?;
+        let selected = names.iter().position(|name| name == highlight).unwrap_or(0);
+        let mut browser = Self {
+            directory: directory.into(),
+            names,
+            selected,
+            preview: Vec::new(),
+        };
+        browser.select(store, selected);
+        Ok(browser)
     }
-    let footer = format!(
-        "j/k 移动  h/l 折叠/展开  Enter 切换  v body 跨行/分栏  z 键区全宽  </> 调宽  r 刷新  q 退出{}",
-        if status.is_empty() {
-            String::new()
+
+    fn name(&self) -> &str {
+        self.names.get(self.selected).map_or("", String::as_str)
+    }
+
+    fn key(&self) -> String {
+        format!("{}{}", self.directory, self.name())
+    }
+
+    fn select(&mut self, store: &Store, position: usize) {
+        self.selected = position.min(self.names.len().saturating_sub(1));
+        self.preview = if self.names.is_empty() {
+            vec!["Empty directory".into(), ":new TYPE /key".into()]
+        } else if self.name().ends_with('/') {
+            vec!["Directory".into(), "Enter to open".into()]
         } else {
-            format!("  ·  {status}")
-        }
-    );
-    screen.push_str(&format!(
-        "{ESCAPE}[{height};1H{ESCAPE}[7m{}{ESCAPE}[0m",
-        fit(&footer, width)
-    ));
-    let mut output = io::stdout();
-    let _ = write!(output, "{screen}");
-    let _ = output.flush();
-}
-
-fn draw_columns(
-    screen: &mut String,
-    panes: &Panes,
-    index: usize,
-    row_number: usize,
-    start_column: usize,
-    width: usize,
-) {
-    let head_width = HEAD_COLUMN_WIDTH.min(width / 3);
-    let attribute_width = ATTR_COLUMN_WIDTH.min(width / 3);
-    let body_width = width.saturating_sub(head_width + attribute_width + COLUMN_GAP * 2);
-    let body_column = start_column + head_width + COLUMN_GAP;
-    let attribute_column = body_column + body_width + COLUMN_GAP;
-    let head_line = panes.head.get(index).map(String::as_str).unwrap_or("");
-    let body_line = panes.body.get(index).map(String::as_str).unwrap_or("");
-    let attribute_line = panes
-        .attributes
-        .get(index)
-        .map(String::as_str)
-        .unwrap_or("");
-    screen.push_str(&format!(
-        "{ESCAPE}[{row_number};{start_column}H{}",
-        fit(&pad(head_line, head_width), head_width)
-    ));
-    screen.push_str(&format!(
-        "{ESCAPE}[{row_number};{}H{DIVIDER}",
-        body_column - 1
-    ));
-    screen.push_str(&format!(
-        "{ESCAPE}[{row_number};{body_column}H{}",
-        fit(&pad(body_line, body_width), body_width)
-    ));
-    screen.push_str(&format!(
-        "{ESCAPE}[{row_number};{}H{DIVIDER}",
-        attribute_column - 1
-    ));
-    screen.push_str(&format!(
-        "{ESCAPE}[{row_number};{attribute_column}H{}",
-        fit(attribute_line, attribute_width)
-    ));
-}
-
-fn draw_cross_line(
-    screen: &mut String,
-    panes: &Panes,
-    index: usize,
-    row_number: usize,
-    start_column: usize,
-    width: usize,
-) {
-    let summary_count = panes.summary.len();
-    let line = if index < summary_count {
-        panes.summary[index].as_str()
-    } else if index == summary_count {
-        ""
-    } else {
-        panes
-            .body
-            .get(index - summary_count - 1)
-            .map(String::as_str)
-            .unwrap_or("")
-    };
-    screen.push_str(&format!(
-        "{ESCAPE}[{row_number};{start_column}H{}",
-        fit(line, width)
-    ));
-}
-
-fn row_text(row: &Row) -> String {
-    format!("{}{}", "  ".repeat(row.depth), row.name)
-}
-
-fn build_panes(store: &Store, row: &Row) -> Panes {
-    let mut head = Vec::new();
-    let mut body = Vec::new();
-    let mut attributes = Vec::new();
-    let mut summary = Vec::new();
-    summary.push(format!("key: {}", row.key));
-    if row.is_directory {
-        match store::list(store, &row.key) {
-            Ok(children) => body.push(format!("directory, {} entries", children.len())),
-            Err(status) => body.push(format!("list failed: {status}")),
-        }
-        return Panes {
-            summary,
-            head,
-            body,
-            attributes,
+            preview(store, &self.key()).unwrap_or_else(|error| vec![error.message])
         };
     }
-    let wire = match store.space.get(&row.key) {
-        Ok(Some(wire)) => wire,
-        Ok(None) => {
-            body.push("(missing)".to_string());
-            return Panes {
-                summary,
-                head,
-                body,
-                attributes,
-            };
-        }
-        Err(status) => {
-            body.push(format!("resolve failed: {status}"));
-            return Panes {
-                summary,
-                head,
-                body,
-                attributes,
-            };
-        }
-    };
-    let (body_length, attribute_length) = store::head_fields(&wire);
-    let padding_is_zero = wire[11..16].iter().all(|byte| *byte == 0);
-    head.push(format!("bodylen {body_length}"));
-    head.push(format!("attrslen {attribute_length}"));
-    head.push(format!("total {}", wire.len()));
-    head.push(format!("storage {}", wire[10]));
-    head.push(format!(
-        "padding {}",
-        if padding_is_zero { "zero" } else { "NONZERO" }
-    ));
-    summary.push(format!(
-        "bodylen={body_length} attrslen={attribute_length} total={} storage={} padding={}",
-        wire.len(),
-        wire[10],
-        if padding_is_zero { "zero" } else { "NONZERO" }
-    ));
-    let language_type = store::langtype(&wire)
-        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-        .unwrap_or_else(|| "(none)".to_string());
-    summary.push(format!("langtype={language_type}"));
-    body.push(format!("langtype: {language_type}"));
-    let stored_body = store::body(&wire);
-    if stored_body.is_empty() {
-        body.push("(empty body)".to_string());
-    } else if body_is_text(stored_body) {
-        body.extend(
-            String::from_utf8_lossy(stored_body)
-                .lines()
-                .map(|line| line.to_string()),
-        );
-    } else {
-        body.extend(hex_lines(stored_body, 8));
-    }
-    attributes.extend(attribute_lines(&wire, body_length, attribute_length));
-    Panes {
-        summary,
-        head,
-        body,
-        attributes,
-    }
 }
 
-fn attribute_lines(wire: &[u8], body_length: u64, attribute_length: u16) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut cursor = 16 + body_length as usize;
-    let end = cursor + attribute_length as usize;
-    if cursor >= end {
-        lines.push("(none)".to_string());
-        return lines;
-    }
-    while cursor + 3 <= end {
-        let tag = wire[cursor];
-        let length = u16::from_le_bytes([wire[cursor + 1], wire[cursor + 2]]) as usize;
-        if cursor + 3 + length > end {
-            lines.push("overflow".to_string());
-            break;
+fn preview(store: &Store, key: &str) -> Outcome<Vec<String>> {
+    let record = store::read(store, key)?;
+    let name = store::type_name(&record).unwrap_or("(untyped)");
+    let body = store::body(&record);
+    let mut lines = vec![format!("{name}   {} B", body.len()), String::new()];
+    if record[10] == 0 && body.len() <= 65536 {
+        if let Ok(text) = decode_text(name, body) {
+            lines.extend(text.split('\n').take(32).map(String::from));
+            return Ok(lines);
         }
-        let data = &wire[cursor + 3..cursor + 3 + length];
-        let text = String::from_utf8_lossy(data);
-        if text.chars().all(|character| !character.is_control()) {
-            lines.push(format!("tag {tag} len {length} {text}"));
+    }
+    lines.extend(
+        body.chunks(16)
+            .take(16)
+            .enumerate()
+            .map(|(offset, chunk)| store::hex_line(offset, chunk)),
+    );
+    Ok(lines)
+}
+
+enum Screen {
+    Browse(Browser),
+    Edit(Editor),
+}
+
+impl Screen {
+    fn open(store: &Store, path: &str) -> Outcome<Self> {
+        if path.ends_with('/') {
+            Ok(Self::Browse(Browser::open(store, path, "")?))
         } else {
-            let hex: String = data.iter().map(|byte| format!("{byte:02x}")).collect();
-            lines.push(format!("tag {tag} len {length} {hex}"));
+            Ok(Self::Edit(Editor::open(store, path, None)?))
         }
-        cursor += 3 + length;
     }
-    lines
+
+    fn dirty(&self) -> bool {
+        matches!(self,Self::Edit(editor) if editor.dirty())
+    }
+
+    fn path(&self) -> &str {
+        match self {
+            Self::Browse(browser) => &browser.directory,
+            Self::Edit(editor) => &editor.key,
+        }
+    }
 }
 
-fn body_is_text(body: &[u8]) -> bool {
-    body.iter()
-        .all(|byte| *byte == b'\n' || *byte == b'\t' || (0x20..=0x7e).contains(byte))
+struct Session<'a> {
+    store: &'a Store,
+    screen: Screen,
+    prompt: String,
+    search: String,
+    message: String,
+    pending: Option<char>,
+    help: bool,
+    top: usize,
+    left: usize,
 }
 
-fn hex_lines(body: &[u8], bytes_per_line: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    for (offset, chunk) in body.chunks(bytes_per_line).enumerate() {
-        let mut line = format!("{:08x} ", offset * bytes_per_line);
-        for index in 0..bytes_per_line {
-            match chunk.get(index) {
-                Some(byte) => line.push_str(&format!("{byte:02x} ")),
-                None => line.push_str("   "),
+impl<'a> Session<'a> {
+    fn new(store: &'a Store, path: &str) -> Outcome<Self> {
+        Ok(Self {
+            store,
+            screen: Screen::open(store, path)?,
+            prompt: String::new(),
+            search: String::new(),
+            message: String::new(),
+            pending: None,
+            help: false,
+            top: 0,
+            left: 0,
+        })
+    }
+
+    fn show(&mut self, screen: Screen) {
+        self.screen = screen;
+        self.top = 0;
+        self.left = 0;
+        self.pending = None;
+    }
+
+    fn require_saved(&self) -> Outcome<()> {
+        if self.screen.dirty() {
+            return Err(Failure::conflict("Unsaved changes. :w saves, :q! discards"));
+        }
+        Ok(())
+    }
+
+    fn parent(&mut self) -> Outcome<()> {
+        self.require_saved()?;
+        let path = self.screen.path();
+        if path != "/" {
+            let (directory, highlight) =
+                path.split_at(path.trim_end_matches('/').rfind('/').unwrap() + 1);
+            self.show(Screen::Browse(Browser::open(
+                self.store, directory, highlight,
+            )?));
+        }
+        Ok(())
+    }
+
+    fn paste(&mut self, text: &str) -> Outcome<bool> {
+        if !self.prompt.is_empty() {
+            self.prompt.push_str(text.trim_end_matches(['\r', '\n']));
+        } else if let Screen::Edit(editor) = &mut self.screen {
+            let entering = !editor.inserting();
+            if entering {
+                editor.begin()?;
+            }
+            editor
+                .buffer
+                .insert(&text.replace("\r\n", "\n").replace('\r', "\n"));
+            if entering {
+                editor.finish();
             }
         }
-        line.push_str(" |");
-        for byte in chunk {
-            line.push(if (0x20..=0x7e).contains(byte) {
-                *byte as char
-            } else {
-                '.'
-            });
+        Ok(false)
+    }
+
+    fn command(&mut self) -> Outcome<bool> {
+        let input = std::mem::take(&mut self.prompt);
+        if let Some(search) = input.strip_prefix('/') {
+            if !search.is_empty() {
+                self.search = search.into();
+            }
+            return self.find(false);
         }
-        line.push('|');
-        lines.push(line);
+        let command = input[1..].trim_start();
+        match command {
+            "q!" => return Ok(true),
+            "q" => {
+                self.require_saved()?;
+                return Ok(true);
+            }
+            "w" | "wq" => {
+                let Screen::Edit(editor) = &mut self.screen else {
+                    return Err(Failure::usage("open a value first"));
+                };
+                let length = editor.save(self.store)?;
+                self.message = format!("Written   {length} B   {}", editor.key);
+                return Ok(command == "wq");
+            }
+            "e!" => self.show(Screen::open(self.store, self.screen.path())?),
+            "help" => self.help = true,
+            _ if command.starts_with("e ") => {
+                self.require_saved()?;
+                self.show(Screen::open(self.store, command[2..].trim_start())?);
+            }
+            _ if command.starts_with("new ") => {
+                self.require_saved()?;
+                let (langtype, key) = command[4..]
+                    .trim_start()
+                    .split_once(' ')
+                    .ok_or_else(|| Failure::usage(":new TYPE /key"))?;
+                let mut editor = Editor::open(self.store, key.trim_start(), Some(langtype))?;
+                editor.begin()?;
+                self.show(Screen::Edit(editor));
+            }
+            _ => return Err(Failure::usage("Unknown command. Press ? for help")),
+        }
+        Ok(false)
     }
-    lines
+
+    fn find(&mut self, reverse: bool) -> Outcome<bool> {
+        if self.search.is_empty() {
+            return Err(Failure::usage("/text searches this view"));
+        }
+        match &mut self.screen {
+            Screen::Browse(browser) => {
+                let length = browser.names.len();
+                for offset in 1..=length {
+                    let index = (browser.selected + if reverse { length - offset } else { offset })
+                        % length;
+                    if browser.names[index].contains(&self.search) {
+                        browser.select(self.store, index);
+                        return Ok(false);
+                    }
+                }
+            }
+            Screen::Edit(editor) => {
+                if editor.buffer.find(&self.search, reverse) {
+                    return Ok(false);
+                }
+            }
+        }
+        Err(Failure::usage(format!("No match for {}", self.search)))
+    }
+
+    fn press(&mut self, key: KeyEvent) -> Outcome<bool> {
+        use KeyCode::*;
+        if self.help {
+            self.help = false;
+            return Ok(false);
+        }
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let code = match (key.code, control) {
+            (Char('c' | '['), true) => Esc,
+            (Char('r'), true) => {
+                if let Screen::Edit(editor) = &mut self.screen {
+                    if !editor.inserting() && self.prompt.is_empty() {
+                        editor.redo();
+                    }
+                }
+                return Ok(false);
+            }
+            (_, true) => return Ok(false),
+            _ => key.code,
+        };
+        if !self.prompt.is_empty() {
+            match code {
+                Esc => self.prompt.clear(),
+                Enter => return self.command(),
+                Backspace => {
+                    let length = self.prompt.graphemes(true).next_back().unwrap().len();
+                    self.prompt.truncate(self.prompt.len() - length);
+                }
+                Char(letter) => self.prompt.push(letter),
+                _ => {}
+            }
+            return Ok(false);
+        }
+        if let Screen::Edit(editor) = &mut self.screen {
+            if editor.inserting() {
+                match code {
+                    Esc => {
+                        editor.buffer.horizontal(false);
+                        editor.finish();
+                    }
+                    Char(letter) => editor.buffer.insert(letter.encode_utf8(&mut [0; 4])),
+                    Enter => editor.buffer.insert("\n"),
+                    Tab => editor.buffer.insert("\t"),
+                    Backspace => editor.buffer.erase(true),
+                    Delete => editor.buffer.erase(false),
+                    _ => move_cursor(editor, code),
+                }
+                return Ok(false);
+            }
+        }
+        let pending = self.pending.take();
+        match code {
+            Char('q') => {
+                self.require_saved()?;
+                return Ok(true);
+            }
+            Char('?') => self.help = true,
+            Char(letter @ (':' | '/')) => self.prompt.push(letter),
+            Char('n' | 'N') => return self.find(code == Char('N')),
+            Char('g') if pending != Some('g') => self.pending = Some('g'),
+            Esc if pending.is_some() => {}
+            Esc => self.parent()?,
+            _ => match &mut self.screen {
+                Screen::Browse(browser) => match code {
+                    Left | Char('h') | Backspace => self.parent()?,
+                    Down | Char('j') => browser.select(self.store, browser.selected + 1),
+                    Up | Char('k') => {
+                        browser.select(self.store, browser.selected.saturating_sub(1))
+                    }
+                    Home | Char('g') => browser.select(self.store, 0),
+                    End | Char('G') => browser.select(self.store, browser.names.len()),
+                    Char('r') => {
+                        *browser = Browser::open(self.store, &browser.directory, browser.name())?;
+                    }
+                    Right | Enter | Char('l' | 'i') if !browser.names.is_empty() => {
+                        let mut next = Screen::open(self.store, &browser.key())?;
+                        if let Screen::Edit(editor) = &mut next {
+                            if code == Char('i') {
+                                editor.begin()?;
+                            }
+                        }
+                        self.show(next);
+                    }
+                    _ => {}
+                },
+                Screen::Edit(editor) => match code {
+                    Char('u') => editor.undo(),
+                    Char(letter @ ('d' | 'c')) if pending != Some(letter) => {
+                        self.pending = Some(letter)
+                    }
+                    Char('x' | 'd') | Delete => {
+                        editor.begin()?;
+                        if code == Char('d') {
+                            editor.buffer.delete_line();
+                        } else if !editor.buffer.line().is_empty() {
+                            editor.buffer.erase(false);
+                        }
+                        editor.finish();
+                    }
+                    Char('i' | 'a' | 'I' | 'A' | 'o' | 'c' | 'S') => {
+                        editor.begin()?;
+                        match code {
+                            Char('a') => editor.buffer.horizontal(true),
+                            Char('A') => editor.buffer.end(),
+                            Char('I') => editor.buffer.home(),
+                            Char('o') => {
+                                editor.buffer.end();
+                                editor.buffer.insert("\n");
+                            }
+                            Char('S' | 'c') => editor.buffer.clear_line(),
+                            _ => {}
+                        }
+                    }
+                    _ => move_cursor(editor, code),
+                },
+            },
+        }
+        Ok(false)
+    }
+
+    fn draw(&mut self, output: &mut impl Write, columns: usize, rows: usize) -> io::Result<()> {
+        let mut frame = Vec::new();
+        queue!(frame, Hide, MoveTo(0, 0))?;
+        if columns < 18 || rows < 5 {
+            write!(frame, "\x1b[2JResize terminal")?;
+            output.write_all(&frame)?;
+            return output.flush();
+        }
+        let height = rows - 3;
+        let mut cursor = None;
+        let mut gutter = 0;
+        let (mode, position, hint) = match &mut self.screen {
+            Screen::Browse(browser) => {
+                self.top = scroll(self.top, browser.selected, height);
+                let count = browser.names.len();
+                let index = if count > 0 { browser.selected + 1 } else { 0 };
+                (
+                    "BROWSE",
+                    format!("{index}/{count}"),
+                    "j/k move   Enter open   h up   / find   r refresh   ? help   q quit",
+                )
+            }
+            Screen::Edit(editor) => {
+                if !editor.inserting() {
+                    editor.buffer.normal_cursor();
+                }
+                let position = editor.buffer.position();
+                gutter = editor.buffer.lines.len().to_string().len() + 2;
+                self.top = scroll(self.top, editor.buffer.row, height);
+                self.left = scroll(self.left, position, columns - gutter);
+                if !self.help {
+                    cursor = Some((
+                        gutter + position - self.left,
+                        editor.buffer.row - self.top + 1,
+                    ));
+                }
+                let mode = if editor.readonly {
+                    "BYTES"
+                } else if editor.inserting() {
+                    "INSERT"
+                } else {
+                    "NORMAL"
+                };
+                let location = format!(
+                    "{}:{}   {}",
+                    editor.buffer.row + 1,
+                    position + 1,
+                    editor.langtype
+                );
+                let hint = match mode {
+                    "INSERT" => "Esc normal   Type or paste text",
+                    "BYTES" => "Read only   Esc parent   q quit   kvi get --raw KEY",
+                    _ => "i insert   S replace line   u undo   :w save   Esc parent   ? help",
+                };
+                (mode, location, hint)
+            }
+        };
+        let title = format!(
+            " KVI   {}{}",
+            if self.screen.dirty() { "[+]  " } else { "" },
+            self.screen.path()
+        );
+        bar(&mut frame, 0, TITLE, &title, columns)?;
+        for row in 0..height {
+            queue!(frame, MoveTo(0, (row + 1) as u16))?;
+            write!(frame, "{RESET}\x1b[2K")?;
+            if self.help {
+                if let Some(line) = HELP.get(row) {
+                    write!(frame, "{}", clip(line, 0, columns))?;
+                }
+                continue;
+            }
+            match &self.screen {
+                Screen::Browse(browser) => {
+                    let divided = columns >= 62;
+                    let width = if divided { columns * 2 / 5 } else { columns };
+                    let index = self.top + row;
+                    if let Some(name) = browser.names.get(index) {
+                        let (style, marker) = if index == browser.selected {
+                            (ACTIVE, "› ")
+                        } else if name.ends_with('/') {
+                            (ACCENT, "  ")
+                        } else {
+                            (RESET, "  ")
+                        };
+                        let label = clip(&visible(name), 0, width - 3);
+                        write!(
+                            frame,
+                            "{style}{marker}{label}{}{RESET}",
+                            " ".repeat(width - 2 - label.width())
+                        )?;
+                    } else if row == 0 {
+                        write!(frame, "{MUTED}  (empty)")?;
+                    }
+                    if divided {
+                        queue!(frame, MoveTo(width as u16, (row + 1) as u16))?;
+                        let (style, label) = if row == 0 {
+                            (ACCENT, browser.name())
+                        } else {
+                            (
+                                RESET,
+                                browser.preview.get(row - 1).map_or("", String::as_str),
+                            )
+                        };
+                        write!(
+                            frame,
+                            "{MUTED}│ {style}{}",
+                            clip(&visible(label), 0, columns - width - 2)
+                        )?;
+                    }
+                }
+                Screen::Edit(editor) => {
+                    let buffer = &editor.buffer;
+                    let index = self.top + row;
+                    if let Some(line) = buffer.lines.get(index) {
+                        let style = if index == buffer.row { ACCENT } else { MUTED };
+                        write!(
+                            frame,
+                            "{style} {:>number_width$} {RESET}{}",
+                            index + 1,
+                            clip(&visible(line), self.left, columns - gutter),
+                            number_width = gutter - 2
+                        )?;
+                    } else {
+                        write!(frame, "{MUTED} ~")?;
+                    }
+                }
+            }
+        }
+        let pending = self
+            .pending
+            .map_or(String::new(), |letter| letter.to_string());
+        bar(
+            &mut frame,
+            rows - 2,
+            if mode == "INSERT" { ACTIVE } else { BAR },
+            &format!(" {mode}   {position}   {pending}"),
+            columns,
+        )?;
+        queue!(frame, MoveTo(0, (rows - 1) as u16))?;
+        write!(frame, "{RESET}\x1b[2K")?;
+        if !self.prompt.is_empty() {
+            let prompt = visible(&self.prompt);
+            let offset = prompt.width().saturating_sub(columns - 1);
+            write!(frame, "{ACCENT}{}", clip(&prompt, offset, columns - 1))?;
+            cursor = Some((prompt.width() - offset, rows - 1));
+        } else if self.help {
+            write!(frame, "{ACCENT}{}", clip(" Any key to return", 0, columns))?;
+        } else if !self.message.is_empty() {
+            write!(
+                frame,
+                "{NOTICE}{}",
+                clip(&visible(&self.message), 0, columns)
+            )?;
+        } else {
+            write!(frame, "{MUTED} {}", clip(hint, 0, columns - 1))?;
+        }
+        write!(frame, "{RESET}")?;
+        if let Some((column, row)) = cursor {
+            queue!(frame, MoveTo(column as u16, row as u16), Show)?;
+        }
+        output.write_all(&frame)?;
+        output.flush()
+    }
 }
 
-fn character_width(character: char) -> usize {
-    let code = character as u32;
-    let wide = (0x1100..=0x115f).contains(&code)
-        || (0x2e80..=0xa4cf).contains(&code)
-        || (0xac00..=0xd7a3).contains(&code)
-        || (0xf900..=0xfaff).contains(&code)
-        || (0xfe30..=0xfe4f).contains(&code)
-        || (0xff00..=0xff60).contains(&code)
-        || (0xffe0..=0xffe6).contains(&code)
-        || (0x20000..=0x3fffd).contains(&code);
-    if wide {
-        2
-    } else {
-        1
+fn move_cursor(editor: &mut Editor, code: KeyCode) {
+    use KeyCode::*;
+    let buffer = &mut editor.buffer;
+    match code {
+        Left | Char('h') => buffer.horizontal(false),
+        Right | Char('l') => buffer.horizontal(true),
+        Up | Char('k') => buffer.vertical(buffer.row.saturating_sub(1)),
+        Down | Char('j') => buffer.vertical(buffer.row + 1),
+        Home | Char('0') => buffer.home(),
+        End | Char('$') => buffer.end(),
+        Char('g') => {
+            buffer.vertical(0);
+            buffer.home();
+        }
+        Char('G') => {
+            buffer.vertical(buffer.lines.len() - 1);
+            buffer.home();
+        }
+        _ => {}
     }
 }
 
-fn fit(text: &str, width: usize) -> String {
+fn scroll(start: usize, focus: usize, span: usize) -> usize {
+    start.min(focus).max((focus + 1).saturating_sub(span))
+}
+
+fn clip(text: &str, left: usize, width: usize) -> String {
+    let mut position = 0;
     let mut result = String::new();
-    let mut used = 0;
-    for character in text.chars() {
-        let character_width = character_width(character);
-        if used + character_width > width {
+    for part in text.graphemes(true) {
+        let next = position + part.width();
+        if next > left + width {
             break;
         }
-        result.push(character);
-        used += character_width;
+        if position >= left {
+            result.push_str(part);
+        } else if next > left {
+            result.push_str(&" ".repeat(next - left));
+        }
+        position = next;
     }
     result
 }
 
-fn pad(text: &str, width: usize) -> String {
-    let used: usize = text.chars().map(character_width).sum();
-    format!("{text}{}", " ".repeat(width.saturating_sub(used)))
+fn bar(
+    output: &mut impl Write,
+    row: usize,
+    style: &str,
+    text: &str,
+    width: usize,
+) -> io::Result<()> {
+    let label = clip(&visible(text), 0, width);
+    queue!(output, MoveTo(0, row as u16))?;
+    write!(
+        output,
+        "{style}{label}{}{RESET}",
+        " ".repeat(width - label.width())
+    )
 }
 
-enum Key {
-    Quit,
-    Up,
-    Down,
-    Expand,
-    Collapse,
-    Toggle,
-    ToggleBody,
-    ToggleMaximize,
-    GrowKeyPane,
-    ShrinkKeyPane,
-    Refresh,
-    Top,
-    Bottom,
-    Other,
-}
-
-fn parse_keys(bytes: &[u8]) -> Vec<Key> {
-    let mut keys = Vec::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte == 0x1b {
-            if bytes.get(index + 1) == Some(&b'[') {
-                match bytes.get(index + 2) {
-                    Some(b'A') => keys.push(Key::Up),
-                    Some(b'B') => keys.push(Key::Down),
-                    Some(b'C') => keys.push(Key::Expand),
-                    Some(b'D') => keys.push(Key::Collapse),
-                    _ => keys.push(Key::Other),
-                }
-                index += 3;
-                continue;
-            }
-            keys.push(Key::Other);
-            index += 1;
-            continue;
-        }
-        keys.push(match byte {
-            b'q' => Key::Quit,
-            0x03 => Key::Quit,
-            b'k' => Key::Up,
-            b'j' => Key::Down,
-            b'h' => Key::Collapse,
-            b'l' => Key::Expand,
-            b'g' => Key::Top,
-            b'G' => Key::Bottom,
-            b'\r' | b'\n' => Key::Toggle,
-            b'v' => Key::ToggleBody,
-            b'z' => Key::ToggleMaximize,
-            b'>' => Key::GrowKeyPane,
-            b'<' => Key::ShrinkKeyPane,
-            b'r' => Key::Refresh,
-            _ => Key::Other,
-        });
-        index += 1;
-    }
-    keys
-}
+const HELP: &[&str] = &[
+    "  BROWSE    j k move   Enter open   h parent   r refresh",
+    "  EDIT      h j k l or arrows   0 $ line edges   gg G first/last",
+    "            i insert   a append   I A line start/end   o new line",
+    "            S or cc replace line   x delete character   dd delete line",
+    "            u undo   Ctrl-R redo   Esc normal, then parent",
+    "  FIND      /text Enter   n next   N previous",
+    "  KEYS      :new TYPE /key   :e /key   :e /directory/   :e! reload",
+    "  WRITE     :w save   :wq save and quit   :q quit   :q! discard",
+];

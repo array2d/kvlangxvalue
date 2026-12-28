@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kvlangxvalue"
-version = "0.1.1"
+version = "0.1.2"
 description = "Typed KVLang values on KVSpace shared memory"
 requires-python = ">=3.9"
 dependencies = [
