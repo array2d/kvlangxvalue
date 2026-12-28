@@ -94,6 +94,15 @@ fn convert(
     Ok(output)
 }
 
+pub fn encode_text(langtype: &str, text: &str) -> Result<Vec<u8>, String> {
+    convert(kvlangXvalueTextToBytes, langtype, text.as_bytes(), 0)
+}
+
+pub fn decode_text(langtype: &str, body: &[u8]) -> Result<String, String> {
+    let bytes = convert(kvlangXvalueTextFromBytes, langtype, body, 1)?;
+    String::from_utf8(bytes).map_err(|error| error.to_string())
+}
+
 pub trait Encode {
     const LANGTYPE: &'static str;
     type Body: AsRef<[u8]>;
@@ -176,15 +185,17 @@ pub struct Value {
     record: Vec<u8>,
 }
 
+pub fn record_langtype(record: &[u8]) -> Result<&str, String> {
+    let name = kvspace::attribute(record, LANGTYPE).ok_or("key has no langtype record")?;
+    if name.is_empty() || name.contains(&0) {
+        return Err("invalid langtype".into());
+    }
+    std::str::from_utf8(name).map_err(|error| error.to_string())
+}
+
 impl Value {
     fn from_record(record: Vec<u8>) -> Result<Self, String> {
-        let name = kvspace::attribute(&record, LANGTYPE).ok_or("key has no langtype record")?;
-        if name.is_empty() || name.contains(&0) {
-            return Err("invalid langtype".into());
-        }
-        let langtype = std::str::from_utf8(name)
-            .map_err(|error| error.to_string())?
-            .to_owned();
+        let langtype = record_langtype(&record)?.to_owned();
         Ok(Self { langtype, record })
     }
 
@@ -201,8 +212,7 @@ impl Value {
     }
 
     pub fn text(&self) -> Result<String, String> {
-        let bytes = convert(kvlangXvalueTextFromBytes, &self.langtype, self.body(), 1)?;
-        String::from_utf8(bytes).map_err(|error| error.to_string())
+        decode_text(&self.langtype, self.body())
     }
 }
 
@@ -263,8 +273,7 @@ impl Store {
     }
 
     pub fn write_text(&self, key: &str, langtype: &str, text: &str) -> Result<(), String> {
-        let body = convert(kvlangXvalueTextToBytes, langtype, text.as_bytes(), 0)?;
-        self.set(key, langtype, &body)
+        self.set(key, langtype, &encode_text(langtype, text)?)
     }
 
     pub fn read_text(&self, key: &str) -> Result<Option<(String, String)>, String> {

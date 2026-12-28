@@ -21,6 +21,10 @@ add_test(NAME wire COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/compare_wire_golden.s
     "$<TARGET_FILE:xvalue_wire_golden>" "$<TARGET_FILE:xvalue_wire_header>")
 
 if(KVLANG_XVALUE_BUILD_KVI)
+    find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
     add_test(NAME cli COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/cli_test.sh"
         "${PROJECT_BINARY_DIR}/bin/kvi" "${CMAKE_CURRENT_BINARY_DIR}/cli_test.shm")
+    add_test(NAME terminal COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/terminal.py"
+        "${PROJECT_BINARY_DIR}/bin/kvi")
+    set_tests_properties(terminal PROPERTIES TIMEOUT 60)
 endif()

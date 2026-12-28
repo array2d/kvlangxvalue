@@ -1,6 +1,6 @@
 # kvlangxvalue
 
-**kvlangxvalue** defines how programs store and read typed values in [KVSpace](https://github.com/array2d/kvspace). The same C11 implementation works as a header-only library or a shared library. [kvi](kvi/) uses the Rust binding for its command-line tools and interactive browser. Neither mode requires the KVLang compiler or runtime.
+**kvlangxvalue** defines how programs store and read typed values in [KVSpace](https://github.com/array2d/kvspace). The same C11 implementation works as a header-only library or a shared library. [kvi](kvi/) uses the Rust binding for its terminal editor and standard input/output commands. Both run independently of the KVLang compiler and runtime.
 
 ## Build and install
 
@@ -29,22 +29,69 @@ export PATH="$prefix/bin:$PATH"
 
 For a per-user installation, set `prefix="$HOME/.local"` before configuring either project. Keep `$HOME/.local/bin` on your shell's `PATH`.
 
-## Try kvi
+## Edit a value with kvi
 
-Set `KVSPACE` to a shared-memory store. Using the same address in another terminal lets you inspect the same data.
+You can also unpack the matching `kvi-v0.1.2-*.tar.gz` from [Releases](https://github.com/array2d/kvlangxvalue/releases/tag/v0.1.2). Keep its `bin` and `lib` directories together. Run `bin/kvi --version` to check the installed executable.
 
 ```sh
 export KVSPACE="shm://$(mktemp -d)/demo"
-kvi newT /answer int64 42
-kvi readT /answer
-kvi attr /answer
-kvi newT '/slots/@[2]int32:2,-1' int64 9
-kvi list /slots/
+kvi put /answer int64 42
+kvi put '/slots/@[2]int32:2,-1' int64 9
+kvi /answer
 ```
 
-`kvi readT /answer` prints `int64` and `42` separated by a tab. Directory paths must end in `/`. For example, `kvi list /slots` exits with status 2 and suggests `kvi list /slots/`. The value `/slots` and the directory `/slots/` can coexist.
+Press `S`, type `43`, press Esc, then type `:wq` and press Enter. `kvi get /answer` now returns `43`. Opening a value keeps a local draft. Only `:w` and `:wq` save it.
 
-Run `kvi` without arguments to browse the store. Use `j` and `k` to move, Enter to expand or collapse a directory, `r` to refresh, and `q` to quit.
+- Run `kvi` to browse from `/`, or `kvi /slots/` to start in a directory. Use `j` and `k` or the arrow keys to move, Enter to open, `h` to go up and `r` to reload the list. `/text` searches the current view. `n` and `N` jump between matches. Press `?` for help.
+- In a value, use `i` to insert, `a` to append, `A` to append at line end, `o` to open a line and `S` to replace a line. Paste works in insert mode. Esc returns to normal mode. Use `x` or `dd` to delete, `u` to undo and Ctrl-R to redo. Press Esc in normal mode to go up to the directory.
+- `:new []char/utf8 /notes/today` opens a new typed draft. `:e /answer` opens an existing key. `:q` refuses to discard edits. `:q!` discards them and exits. `:e!` discards them and reloads the current key.
+- A save checks the original body and attributes for external changes. Conflicts leave your draft open. The check and write are separate operations. Coordinate concurrent writers outside kvi. Values without a usable text codec or inline body have a read-only preview of up to 4096 bytes.
+
+## Use kvi from an agent or shell
+
+Use a strict absolute key. The value `/slots` and the directory `/slots/` can coexist. Use `list --strict` or batch `list` to get direct member names with type markers intact. For example, `@[2]int32:2,-1` and `[2,-1]` address distinct keys. Append each member to the directory path verbatim.
+
+```sh
+printf 'line one\nline two\n' | kvi put /notes/today '[]char/utf8'
+kvi get /notes/today
+kvi get /answer int64
+kvi list --strict /slots/
+kvi get --raw /answer | kvi put --raw /copy int64
+```
+
+`put KEY TYPE [TEXT]` reads stdin through end of file when the text argument is omitted. Character data retains every byte of the UTF-8 input, including final newlines and embedded NULs. Scalar numbers and booleans accept a final line ending on stdin. `get KEY [TYPE]` emits only the decoded text with no added newline. The optional type must match exactly. `--raw` transfers body bytes directly. Raw writers supply the representation required by the declared type.
+
+A successful write is silent. A failed command sends the diagnostic to stderr. Running without arguments requires a terminal on both stdin and stdout. Use `kvi --help` for the full command list.
+
+| Exit status in ascending order | Meaning |
+| ---: | --- |
+| 0 | Success |
+| 1 | Conversion, storage or input/output failure |
+| 2 | Invalid command, path or request |
+| 3 | Missing value |
+| 4 | Type mismatch, unsupported storage or edit conflict |
+
+For repeated calls, start `kvi batch` once. Write one UTF-8 JSON object per line, flush and read one reply. kvi flushes each response immediately. Every request uses the same open KVSpace connection. An optional `id` is echoed. Values are strings so the largest 64-bit integers survive the round trip.
+
+```sh
+kvi batch <<'END'
+{"id":1,"op":"put","key":"/answer","langtype":"uint64","value":"1"}
+{"id":2,"op":"get","key":"/answer","langtype":"int64"}
+{"id":3,"op":"list","key":"/slots/"}
+END
+```
+
+The first request deliberately asks for a type change. It fails and leaves `/answer` untouched. The next two requests succeed.
+
+```json
+{"code":4,"error":"expected uint64, found int64","id":1,"ok":false}
+{"id":2,"langtype":"int64","ok":true,"value":"43"}
+{"id":3,"members":["@[2]int32:2,-1"],"ok":true}
+```
+
+Check `ok` on every response. Errors carry a numeric `code` and a message. A malformed line also receives an error, then processing continues. A clean end of stream exits with status 0, including after individual request failures. JSON is used only for the command stream. KVSpace stores typed bytes and attributes.
+
+`put` creates missing keys and preserves existing types and attributes. `writeT KEY [TEXT]` uses the existing type. `newT KEY TYPE [TEXT]` explicitly replaces both the value and attributes. `readT KEY` prints the type, a tab, the text and a final newline. `print`, `head` and `attr` inspect a value. Plain `list DIR/` abbreviates array keys for display. `cp SOURCE TARGET` and `del KEY` operate on individual values.
 
 ## How a value is stored
 
@@ -129,7 +176,7 @@ Add the crate to the consuming project's dependencies and set the search paths f
 
 ```toml
 [dependencies]
-kvlangxvalue = { git = "https://github.com/array2d/kvlangxvalue.git", tag = "v0.1.1" }
+kvlangxvalue = { git = "https://github.com/array2d/kvlangxvalue.git", tag = "v0.1.2" }
 ```
 
 ```sh
