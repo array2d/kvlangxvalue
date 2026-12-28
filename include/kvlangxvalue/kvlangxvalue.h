@@ -65,6 +65,8 @@ int kvlangxvalueWriteBody(uint8_t *wire, const uint8_t *body,
 int kvlangxvalueWriteLangtype(uint8_t *wire, uint64_t body_len, char prefix,
                               const char *langtype);
 
+int kvlangXvalueEncodeAttributes(const char *langtype, uint8_t *output, size_t capacity);
+
 uint8_t *kvlangXvalueNewKey(void *handle, const void *key, uint64_t length, const kvspace_anchor_t *anchor,
                             kvspace_key_format_t format, const uint8_t *raw, uint32_t raw_len, const char *langtype);
 
@@ -1045,6 +1047,17 @@ int kvlangxvalueWriteBody(uint8_t *wire, const uint8_t *body,
     return 0;
 }
 
+static void kvlang_xvalue_write_langtype_record(uint8_t *record, char prefix, const char *langtype, uint16_t payload) {
+    record[0] = KVLANG_XVALUE_ATTR_TAG_LANGTYPE;
+    record[1] = (uint8_t)payload;
+    record[2] = (uint8_t)(payload >> 8);
+    if (prefix)
+        record[3] = (uint8_t)prefix;
+    const size_t length = payload - (prefix != 0);
+    if (length)
+        memcpy(record + 3 + (prefix != 0), langtype, length);
+}
+
 int kvlangxvalueWriteLangtype(uint8_t *wire, uint64_t body_len, char prefix,
                               const char *langtype) {
     if (!wire)
@@ -1056,18 +1069,8 @@ int kvlangxvalueWriteLangtype(uint8_t *wire, uint64_t body_len, char prefix,
     const uint64_t attr_len = payload ? 3 + payload : 0;
     if (kvspaceXvalueHeadAttrsLen(head) != attr_len)
         return -1;
-    if (attr_len == 0)
-        return 0;
-    uint8_t *record = wire + KVSPACE_XVALUE_HEAD_LEN + body_len;
-    record[0] = KVLANG_XVALUE_ATTR_TAG_LANGTYPE;
-    record[1] = (uint8_t)payload;
-    record[2] = (uint8_t)(payload >> 8);
-    uint64_t at = 3;
-    if (prefix)
-        record[at++] = (uint8_t)prefix;
-    const uint64_t text = langtype ? (uint64_t)strlen(langtype) : 0;
-    if (text)
-        memcpy(record + at, langtype, (size_t)text);
+    if (attr_len)
+        kvlang_xvalue_write_langtype_record(wire + KVSPACE_XVALUE_HEAD_LEN + body_len, prefix, langtype, (uint16_t)payload);
     return 0;
 }
 
@@ -1139,10 +1142,7 @@ static const char *compact_array_element(const char *type) {
 }
 
 static void write_compact_type(uint8_t *record, uint16_t capacity, const char *type, uint16_t length) {
-    record[0] = KVLANG_XVALUE_ATTR_TAG_LANGTYPE;
-    record[1] = (uint8_t)length;
-    record[2] = (uint8_t)(length >> 8);
-    memcpy(record + 3, type, length);
+    kvlang_xvalue_write_langtype_record(record, 0, type, length);
     uint8_t *reserve = record + 3 + length;
     uint16_t unused = capacity - length;
     reserve[0] = KVLANG_XVALUE_ATTR_TAG_SHAPE_RESERVE;
@@ -1157,23 +1157,49 @@ enum {
     compact_shape_maximum = 1 + KVLANG_XVALUE_COMPACT_MAX_AXES * (compact_decimal_digits + 1)
 };
 
-uint8_t *kvlangXvalueNewKey(void *handle, const void *key, uint64_t length, const kvspace_anchor_t *anchor,
-                            kvspace_key_format_t format, const uint8_t *raw, uint32_t raw_len, const char *langtype) {
-    const size_t text = langtype ? strlen(langtype) : 0;
+typedef struct {
+    size_t length;
+    size_t total;
+    bool compact;
+} kvlang_xvalue_attribute_layout;
+
+static kvlang_xvalue_attribute_layout kvlang_xvalue_attribute_layout_for(const char *langtype) {
+    const size_t length = langtype ? strlen(langtype) : 0;
     const char *element = compact_array_element(langtype);
-    size_t attributes = text ? 3 + text : 0;
+    size_t total = length ? 3 + length : 0;
     if (element) {
         size_t shape = element - langtype;
         if (shape < compact_shape_capacity) shape = compact_shape_capacity;
-        attributes = 6 + shape + strlen(element);
+        total = 6 + shape + strlen(element);
     }
-    if (attributes > UINT16_MAX) return NULL;
-    uint8_t *wire = allocate_at(handle, key, length, anchor, format, raw_len, (uint16_t)attributes);
+    return (kvlang_xvalue_attribute_layout){length, total, element != NULL};
+}
+
+static void kvlang_xvalue_write_attributes(uint8_t *output, const char *langtype, kvlang_xvalue_attribute_layout layout) {
+    if (layout.compact)
+        write_compact_type(output, layout.total - 6, langtype, layout.length);
+    else if (layout.length)
+        kvlang_xvalue_write_langtype_record(output, 0, langtype, layout.length);
+}
+
+int kvlangXvalueEncodeAttributes(const char *langtype, uint8_t *output, size_t capacity) {
+    const kvlang_xvalue_attribute_layout layout = kvlang_xvalue_attribute_layout_for(langtype);
+    if (!layout.length) return -EINVAL;
+    if (layout.total > UINT16_MAX) return -EOVERFLOW;
+    if (output) {
+        if (capacity < layout.total) return -ENOSPC;
+        kvlang_xvalue_write_attributes(output, langtype, layout);
+    }
+    return (int)layout.total;
+}
+
+uint8_t *kvlangXvalueNewKey(void *handle, const void *key, uint64_t length, const kvspace_anchor_t *anchor,
+                            kvspace_key_format_t format, const uint8_t *raw, uint32_t raw_len, const char *langtype) {
+    const kvlang_xvalue_attribute_layout layout = kvlang_xvalue_attribute_layout_for(langtype);
+    if (layout.total > UINT16_MAX) return NULL;
+    uint8_t *wire = allocate_at(handle, key, length, anchor, format, raw_len, (uint16_t)layout.total);
     if (!wire || kvlangxvalueWriteBody(wire, raw, raw_len)) return NULL;
-    if (element)
-        write_compact_type(wire + KVSPACE_XVALUE_HEAD_LEN + raw_len, attributes - 6, langtype, text);
-    else if (kvlangxvalueWriteLangtype(wire, raw_len, 0, langtype))
-        return NULL;
+    kvlang_xvalue_write_attributes(wire + KVSPACE_XVALUE_HEAD_LEN + raw_len, langtype, layout);
     return wire;
 }
 

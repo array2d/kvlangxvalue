@@ -1,10 +1,10 @@
 # kvlangxvalue
 
-**kvlangxvalue** defines how programs store and read typed values in [KVSpace](https://github.com/array2d/kvspace). The same C11 implementation works as a header-only library or a shared library. [kvi](kvi/) uses the shared library for its command-line tools and interactive browser. Neither mode requires the KVLang compiler or runtime.
+**kvlangxvalue** defines how programs store and read typed values in [KVSpace](https://github.com/array2d/kvspace). The same C11 implementation works as a header-only library or a shared library. [kvi](kvi/) uses the Rust binding for its command-line tools and interactive browser. Neither mode requires the KVLang compiler or runtime.
 
 ## Build and install
 
-Use CMake 3.20 or later, a C11 compiler, Git, Python 3, and the KVSpace revision in [deps.json](deps.json). Building kvi also requires Rust and Cargo. To build only the C library and its tests, add `-DKVLANG_XVALUE_BUILD_KVI=OFF` to the second CMake configuration command.
+Use CMake 3.20 or later, a C11 compiler, Git, Python 3.9 or later, and the KVSpace revision in [deps.json](deps.json). Building kvi also requires Rust and Cargo. To build only the C library and its tests, add `-DKVLANG_XVALUE_BUILD_KVI=OFF` to the second CMake configuration command.
 
 Run these commands from the root of this repository. They install both projects into the same local directory.
 
@@ -91,17 +91,79 @@ Both modes expose the same [constructors, attributes, and array operations](incl
 
 The other public headers cover [character encoding](include/kvlangxvalue/char_codec.h), [coordinates and parameter references](include/kvlangxvalue/key.h), and [type matching](include/kvlangxvalue/langtype.h).
 
-## Examples and tests
+## Python and Rust bindings
 
-The [tutorials](tutorial/) show how C and C++ programs use the installed library and how Python and Rust programs read and write the binary format directly. The last two examples verify data integrity across updates and check that a separate reader process can recover the writer's data after it exits.
+The [Python package](bindings/py/) and [Rust crate](bindings/rust/) use KVSpace v0.3.46 for connections, typed keys, anchors, directories and storage. Both call the installed `libkvlang_xvalue` for attribute layout and text conversion. The typed interface requires a nonempty `langtype`. A raw KVSpace record can omit it.
 
-With kvi installed, a C++17 compiler, and `rustc` available, run the suite in a temporary workspace.
+### Python
+
+After the native build above, install the two Python packages in a virtual environment. The commands use the same KVSpace checkout as the C library.
 
 ```sh
-python3 tutorial/test.py --prefix "$prefix"
+python3 -m venv build/python
+. build/python/bin/activate
+python -m pip install --no-deps ./build/kvspace-source/bindings/py ./bindings/py
+export KVLANGXVALUE_LIBRARY_DIRECTORY="$prefix/lib"
+export KVSPACE="shm://$(mktemp -d)/example"
 ```
 
-The suite compiles five programs, runs six examples, and uses kvi to read back an integer and a UTF-8 string written by C. To compare the bytes produced by two builds, pass both `xvalue_wire_golden` executables to [tests/compare_wire_golden.sh](tests/compare_wire_golden.sh).
+```python
+import os
+from kvlangxvalue import Store, configure
+
+configure(os.environ["KVLANGXVALUE_LIBRARY_DIRECTORY"])
+with Store.open(os.environ["KVSPACE"]) as store:
+    store.write("/answer", 42)
+    store.write("/greeting", "你好")
+    assert store.read("/answer", "int64") == 42
+    assert store.read_text("/greeting") == ("[]char/utf8", "你好")
+```
+
+`Store(space)` wraps an existing Python `kvspace.KVSpace` connection. The caller retains ownership. For separate native library directories, call `configure(value_directory, kvspace_directory)`. Python maps `bool`, `int`, `float` and `str` to `bool`, `int64`, `float64` and `[]char/utf8`. Use `write_text` for other scalar widths or encodings.
+
+`get` returns a snapshot or `None` for a missing key. `read` and `view` require the requested type and raise `FileNotFoundError` for a missing key. A `view` is a live writable memory view. Coordinate access with other processes and release the view before resizing, deleting or replacing the value. The [Python tutorial](tutorial/03_python.py) demonstrates relative keys and an anchor.
+
+### Rust
+
+Add the crate to the consuming project's dependencies and set the search paths for the two installed shared libraries.
+
+```toml
+[dependencies]
+kvlangxvalue = { git = "https://github.com/array2d/kvlangxvalue.git", tag = "v0.1.1" }
+```
+
+```sh
+export RUSTFLAGS="-Lnative=$prefix/lib -Lnative=$prefix/lib/kvspace -C link-arg=-Wl,-rpath,$prefix/lib -C link-arg=-Wl,-rpath,$prefix/lib/kvspace"
+```
+
+Use the same `KVSPACE` address to read the values the Python process left behind.
+
+```rust
+use kvlangxvalue::Store;
+
+fn main() -> Result<(), String> {
+    let store = Store::connect(&std::env::var("KVSPACE").unwrap())?;
+    assert_eq!(store.read::<i64>("/answer")?, Some(42));
+    assert_eq!(store.read::<String>("/greeting")?.as_deref(), Some("你好"));
+    store.write("/result", 84_i64)
+}
+```
+
+`Store { space }` accepts an existing Rust `kvspace::KVSpace`. Reads return owned snapshots. `Ok(None)` means the key was absent. A type mismatch returns an error even when both types have the same width. The [Rust tutorial](tutorial/04_rust.rs) uses a two-integer key under a directory anchor.
+
+Both bindings expose the underlying connection as `store.space`. Use `write` and `read` for native values, `write_text` and `read_text` for the same conversions as `kvi`, and `set(key, langtype, body)` and `get(key)` for binary payloads. With `set`, the caller supplies the bytes in the declared representation. The C encoder adds the shape reserve for compact arrays.
+
+## Examples and tests
+
+Run the following from the repository root with the installed libraries, Python environment and Rust flags above. The C++ tutorial needs a C++17 compiler.
+
+```sh
+cargo test --workspace --locked
+python bindings/py/tests/test_values.py
+python tutorial/test.py --prefix "$prefix"
+```
+
+The [test driver](tutorial/test.py) runs all six examples. After the writers exit, it uses `kvi` to read C, Python and Rust values. A separate Python reader checks the C and Rust outputs and compares identical integers byte for byte. To compare the bytes produced by two C builds, pass both `xvalue_wire_golden` executables to [tests/compare_wire_golden.sh](tests/compare_wire_golden.sh).
 
 ## Origin and license
 

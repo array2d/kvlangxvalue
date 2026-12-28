@@ -1,4 +1,4 @@
-use crate::store::Store;
+use crate::store::{self, Store};
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::process::Command;
@@ -72,7 +72,9 @@ fn size_from_command(command: &str, arguments: &[&str]) -> Option<(usize, usize)
 }
 
 fn env_number(name: &str) -> Option<usize> {
-    std::env::var(name).ok().and_then(|value| value.parse().ok())
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
 }
 
 fn stty(arguments: &[&str]) -> io::Result<()> {
@@ -96,10 +98,7 @@ pub fn run(store: &Store, data_source_name: &str) -> i32 {
         event_loop(store, data_source_name)
     }));
     drop(terminal);
-    match result {
-        Ok(code) => code,
-        Err(_) => 1,
-    }
+    result.unwrap_or(1)
 }
 
 fn event_loop(store: &Store, data_source_name: &str) -> i32 {
@@ -123,12 +122,14 @@ fn event_loop(store: &Store, data_source_name: &str) -> i32 {
             selected,
             &status,
             body_cross_line,
-            key_pane_percent,
-            maximize_key_pane,
+            if maximize_key_pane {
+                100
+            } else {
+                key_pane_percent
+            },
         );
-        let count = match io::stdin().read(&mut input) {
-            Ok(count) => count,
-            Err(_) => 0,
+        let Ok(count) = io::stdin().read(&mut input) else {
+            return 1;
         };
         if count == 0 {
             sleep(Duration::from_millis(10));
@@ -229,7 +230,7 @@ fn collect(
     if !expanded.contains(directory) {
         return;
     }
-    let children = match store.list(directory) {
+    let children = match store::list(store, directory) {
         Ok(children) => children,
         Err(_) => return,
     };
@@ -254,7 +255,9 @@ fn is_directory_name(name: &str) -> bool {
 
 fn parent_directory(key: &str) -> Option<String> {
     let stripped = key.trim_end_matches('/');
-    stripped.rfind('/').map(|index| stripped[..=index].to_string())
+    stripped
+        .rfind('/')
+        .map(|index| stripped[..=index].to_string())
 }
 
 fn draw(
@@ -265,9 +268,9 @@ fn draw(
     status: &str,
     body_cross_line: bool,
     key_pane_percent: usize,
-    maximize_key_pane: bool,
 ) {
     let (height, width) = Terminal::size();
+    let maximize_key_pane = key_pane_percent == 100;
     let left_width = if maximize_key_pane {
         width
     } else {
@@ -362,14 +365,16 @@ fn draw_columns(
 ) {
     let head_width = HEAD_COLUMN_WIDTH.min(width / 3);
     let attribute_width = ATTR_COLUMN_WIDTH.min(width / 3);
-    let body_width = width.saturating_sub(
-        head_width + attribute_width + COLUMN_GAP * 2,
-    );
+    let body_width = width.saturating_sub(head_width + attribute_width + COLUMN_GAP * 2);
     let body_column = start_column + head_width + COLUMN_GAP;
     let attribute_column = body_column + body_width + COLUMN_GAP;
     let head_line = panes.head.get(index).map(String::as_str).unwrap_or("");
     let body_line = panes.body.get(index).map(String::as_str).unwrap_or("");
-    let attribute_line = panes.attributes.get(index).map(String::as_str).unwrap_or("");
+    let attribute_line = panes
+        .attributes
+        .get(index)
+        .map(String::as_str)
+        .unwrap_or("");
     screen.push_str(&format!(
         "{ESCAPE}[{row_number};{start_column}H{}",
         fit(&pad(head_line, head_width), head_width)
@@ -429,7 +434,7 @@ fn build_panes(store: &Store, row: &Row) -> Panes {
     let mut summary = Vec::new();
     summary.push(format!("key: {}", row.key));
     if row.is_directory {
-        match store.list(&row.key) {
+        match store::list(store, &row.key) {
             Ok(children) => body.push(format!("directory, {} entries", children.len())),
             Err(status) => body.push(format!("list failed: {status}")),
         }
@@ -440,7 +445,7 @@ fn build_panes(store: &Store, row: &Row) -> Panes {
             attributes,
         };
     }
-    let wire = match store.resolve(&row.key) {
+    let wire = match store.space.get(&row.key) {
         Ok(Some(wire)) => wire,
         Ok(None) => {
             body.push("(missing)".to_string());
@@ -461,7 +466,7 @@ fn build_panes(store: &Store, row: &Row) -> Panes {
             };
         }
     };
-    let (body_length, attribute_length) = Store::head_fields(&wire);
+    let (body_length, attribute_length) = store::head_fields(&wire);
     let padding_is_zero = wire[11..16].iter().all(|byte| *byte == 0);
     head.push(format!("bodylen {body_length}"));
     head.push(format!("attrslen {attribute_length}"));
@@ -477,13 +482,12 @@ fn build_panes(store: &Store, row: &Row) -> Panes {
         wire[10],
         if padding_is_zero { "zero" } else { "NONZERO" }
     ));
-    let language_type = store
-        .langtype(&wire)
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    let language_type = store::langtype(&wire)
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
         .unwrap_or_else(|| "(none)".to_string());
     summary.push(format!("langtype={language_type}"));
     body.push(format!("langtype: {language_type}"));
-    let stored_body = Store::body(&wire);
+    let stored_body = store::body(&wire);
     if stored_body.is_empty() {
         body.push("(empty body)".to_string());
     } else if body_is_text(stored_body) {
