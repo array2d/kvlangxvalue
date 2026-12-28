@@ -1,61 +1,87 @@
 # kvlangxvalue
 
-多个程序通过 [KVSpace](https://github.com/array2d/kvspace) 交换数据时，使用这套 C 接口读写同一种 xvalue。仓库提供共享库 `libkvlang_xvalue`、公开头文件和命令行工具 `kvi`。它们都能独立于 KVLang 编译器和运行时构建。
+**kvlangxvalue** defines how programs store and read typed values in [KVSpace](https://github.com/array2d/kvspace). It provides a C library, public headers, and [kvi](kvi/), a command-line tool with an interactive browser. All three work independently of the KVLang compiler and runtime.
 
-## 存储约定
+## Build and install
 
-KVSpace 负责带类型的路径、分配和 16 字节的值头。值头后依次是原始数据和属性区。路径段的类型决定如何定位一个键，`langtype` 决定如何解释这个键的值。
+Use CMake 3.20 or later, a C11 compiler, Git, Python 3, and the KVSpace revision in [deps.json](deps.json). Building kvi also requires Rust and Cargo. To build only the C library and its tests, add `-DKVLANG_XVALUE_BUILD_KVI=OFF` to the second CMake configuration command.
 
-| 属性编号（升序） | 名称 | 含义 |
-| ---: | --- | --- |
-| 1 | `langtype` | 值的类型表达式，例如 `int64`、`[]char/utf32`、`[2,3]float64` |
-| 12 | `shape reserve` | 紧接连续数组的类型记录，为原地改变形状预留空间 |
-
-一个连续数组占一个 xvalue。改变形状时须保留元素类型、元素数和数据字节。维数上限由 `KVLANG_XVALUE_COMPACT_MAX_AXES` 定义。
-
-[值的构造、属性和变形](include/kvlangxvalue/kvlangxvalue.h)、[类型匹配](include/kvlangxvalue/langtype.h)、[字符编码](include/kvlangxvalue/char_codec.h) 和 [坐标及参数引用](include/kvlangxvalue/key.h) 是各调用方共用的定义。指令坐标是单个 `[2]int32` 路径段。例如 `/slots/@[2]int32:2,-1` 和 `/slots/[2,-1]` 指向不同的键。后者的末段是字符串。
-
-## 构建
-
-需要 CMake 3.20、C11 编译器及与 [deps.json](deps.json) 一致的 KVSpace。默认构建 kvi，需要 Rust 和 Cargo。只使用 C 库时可以加 `-DKVLANG_XVALUE_BUILD_KVI=OFF`。
+Run these commands from the root of this repository. They install both projects into the same local directory.
 
 ```sh
-export KVSPACE_SRC=/path/to/kvspace
-"$KVSPACE_SRC/ci/deps.sh"
-cmake -S "$KVSPACE_SRC" -B "$KVSPACE_SRC/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib
-cmake --build "$KVSPACE_SRC/build" --parallel
+version=$(python3 -c 'import json; print(json.load(open("deps.json"))["kvspace"])')
+prefix="$PWD/build/prefix"
+git clone --depth 1 --branch "$version" https://github.com/array2d/kvspace.git build/kvspace-source
+build/kvspace-source/ci/deps.sh
+cmake -S build/kvspace-source -B build/kvspace -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_TESTING=OFF -DCMAKE_INSTALL_LIBDIR=lib
+cmake --build build/kvspace --parallel
+cmake --install build/kvspace --prefix "$prefix"
+
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-  -DKVLANG_KVSPACE_INCLUDE_DIRECTORY="$KVSPACE_SRC/include" \
-  -DKVLANG_KVSPACE_LIB_DIRECTORY="$KVSPACE_SRC/build"
+  -DKVLANG_KVSPACE_INCLUDE_DIRECTORY="$prefix/include" \
+  -DKVLANG_KVSPACE_LIB_DIRECTORY="$prefix/lib/kvspace"
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
-cmake --install "$KVSPACE_SRC/build" --prefix "$PWD/build/prefix"
-cmake --install build --prefix "$PWD/build/prefix"
+cmake --install build --prefix "$prefix"
+export PATH="$prefix/bin:$PATH"
 ```
 
-外部项目将安装目录加入 `CMAKE_PREFIX_PATH`，使用 `find_package(kvlangxvalue CONFIG REQUIRED)` 和 `target_link_libraries(app PRIVATE kvlangxvalue::kvlang_xvalue)`。直接使用 C 头文件时，包含 `<kvlangxvalue/kvlangxvalue.h>`。若选择单文件编译，在一个编译单元中定义 `KVLANG_XVALUE_IMPLEMENTATION`，再链接 KVSpace。
+For a per-user installation, set `prefix="$HOME/.local"` before configuring either project. Keep `$HOME/.local/bin` on your shell's `PATH`.
 
-## 多语言教程
+## Try kvi
 
-[tutorial/](tutorial/) 中的 C 和 C++ 示例链接已安装的共享库。Python 和 Rust 示例直接读写 KVSpace 中的值头、数据和属性。另两个 C 示例检查连续更新后的完整性，以及写进程退出后读进程能否重读全部数据。
-
-完成上面的安装后，运行以下命令。它会在独立临时目录中完成 5 次编译和 6 次运行，并让 kvi 复读 C 写入的整数和 UTF-8 字符串。需要 Python 3、C++17 和 rustc。
-
-```sh
-python3 tutorial/test.py --prefix "$PWD/build/prefix"
-```
-
-## kvi
+Set `KVSPACE` to a shared-memory store. Using the same address in another terminal lets you inspect the same data.
 
 ```sh
 export KVSPACE="shm://$(mktemp -d)/demo"
-build/bin/kvi newT /answer int64 42
-build/bin/kvi readT /answer
-build/bin/kvi attr /answer
-build/bin/kvi newT '/slots/@[2]int32:2,-1' int64 9
-build/bin/kvi list /slots/
+kvi newT /answer int64 42
+kvi readT /answer
+kvi attr /answer
+kvi newT '/slots/@[2]int32:2,-1' int64 9
+kvi list /slots/
 ```
 
-`readT` 输出类型和文本值。无参数运行 `kvi` 可浏览目录。用 `tests/compare_wire_golden.sh` 比较两套构建的 `xvalue_wire_golden`，核对相同操作生成的全部字节。
+`kvi readT /answer` prints `int64` and `42` separated by a tab. Run `kvi` without arguments to browse the store. Use `j` and `k` to move, Enter to expand or collapse a directory, `r` to refresh, and `q` to quit.
 
-首次拆分来自 [array2d/kvlang 的 b7361f0f](https://github.com/array2d/kvlang/tree/b7361f0f6b2b85483f0605ace186e17e94490e8e)，沿用 [MIT 许可证](LICENSE)。
+## How a value is stored
+
+KVSpace manages typed paths, allocation, and the 16-byte value header. The header is followed by the body and then the attributes. A path segment's type determines which key is addressed. The `langtype` attribute determines how to interpret that key's body.
+
+For example, the last segment of `/slots/@[2]int32:2,-1` is one pair of 32-bit integers. The last segment of `/slots/[2,-1]` is a string. They address two distinct keys.
+
+| Attribute ID (ascending) | Name | Purpose |
+| ---: | --- | --- |
+| 1 | `langtype` | Stores a type expression such as `int64`, `[]char/utf32`, or `[2,3]float64`. |
+| 12 | Shape reserve | Follows the type record of a compact array and reserves space for reshaping it in place. |
+
+A compact array occupies one xvalue. Reshaping it preserves the element type, element count, and body bytes. `KVLANG_XVALUE_COMPACT_MAX_AXES` sets the maximum rank.
+
+## Use the C library
+
+Add the installation prefix to `CMAKE_PREFIX_PATH` when configuring your project. Link your target to the exported library.
+
+```cmake
+find_package(kvlangxvalue CONFIG REQUIRED)
+target_link_libraries(app PRIVATE kvlangxvalue::kvlang_xvalue)
+```
+
+Include [kvlangxvalue.h](include/kvlangxvalue/kvlangxvalue.h) for constructors, attributes, and array operations. For a single-file build, define `KVLANG_XVALUE_IMPLEMENTATION` before including that header in exactly one translation unit and link against KVSpace.
+
+The other public headers cover [character encoding](include/kvlangxvalue/char_codec.h), [coordinates and parameter references](include/kvlangxvalue/key.h), and [type matching](include/kvlangxvalue/langtype.h).
+
+## Examples and tests
+
+The [tutorials](tutorial/) show how C and C++ programs use the installed library and how Python and Rust programs read and write the binary format directly. The last two examples verify data integrity across updates and check that a separate reader process can recover the writer's data after it exits.
+
+With kvi installed, a C++17 compiler, and `rustc` available, run the suite in a temporary workspace.
+
+```sh
+python3 tutorial/test.py --prefix "$prefix"
+```
+
+The suite compiles five programs, runs six examples, and uses kvi to read back an integer and a UTF-8 string written by C. To compare the bytes produced by two builds, pass both `xvalue_wire_golden` executables to [tests/compare_wire_golden.sh](tests/compare_wire_golden.sh).
+
+## Origin and license
+
+Extracted from [array2d/kvlang at b7361f0f](https://github.com/array2d/kvlang/tree/b7361f0f6b2b85483f0605ace186e17e94490e8e) under the [MIT license](LICENSE).
