@@ -35,6 +35,16 @@ cmake --install build --prefix "$PWD/build/prefix"
 
 外部项目将安装目录加入 `CMAKE_PREFIX_PATH`，使用 `find_package(kvlangxvalue CONFIG REQUIRED)` 和 `target_link_libraries(app PRIVATE kvlangxvalue::kvlang_xvalue)`。直接使用 C 头文件时，包含 `<kvlangxvalue/kvlangxvalue.h>`。若选择单文件编译，在一个编译单元中定义 `KVLANG_XVALUE_IMPLEMENTATION`，再链接 KVSpace。
 
+## 多语言教程
+
+[tutorial/](tutorial/) 中的 C 和 C++ 示例链接已安装的共享库。Python 和 Rust 示例直接读写 KVSpace 中的值头、数据和属性。另两个 C 示例检查连续更新后的完整性，以及写进程退出后读进程能否重读全部数据。
+
+完成上面的安装后，运行以下命令。它会在独立临时目录中完成 5 次编译和 6 次运行，并让 kvi 复读 C 写入的整数和 UTF-8 字符串。需要 Python 3、C++17 和 rustc。
+
+```sh
+python3 tutorial/test.py --prefix "$PWD/build/prefix"
+```
+
 ## kvi
 
 ```sh

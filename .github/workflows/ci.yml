@@ -28,3 +28,5 @@ jobs:
           ctest --test-dir build --output-on-failure
           cmake --install build --prefix "$RUNNER_TEMP/prefix"
           sh tests/cli_test.sh "$RUNNER_TEMP/prefix/bin/kvi" "$RUNNER_TEMP/installed.shm"
+      - name: Run the installed library tutorials
+        run: python3 tutorial/test.py --prefix "$RUNNER_TEMP/prefix"
