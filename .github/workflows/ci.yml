@@ -1,0 +1,30 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  standard:
+    runs-on: ${{ matrix.system }}
+    strategy:
+      matrix:
+        system: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the pinned KVSpace library
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import json; print(json.load(open("deps.json"))["kvspace"])')
+          git clone --depth 1 --branch "$version" https://github.com/array2d/kvspace.git "$RUNNER_TEMP/kvspace"
+          grep -F "kvspace.git?tag=$version#$(git -C "$RUNNER_TEMP/kvspace" rev-parse HEAD)" kvi/Cargo.lock
+          "$RUNNER_TEMP/kvspace/ci/deps.sh"
+          cmake -S "$RUNNER_TEMP/kvspace" -B "$RUNNER_TEMP/kvspace/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build "$RUNNER_TEMP/kvspace/build" --parallel
+          cmake --install "$RUNNER_TEMP/kvspace/build" --prefix "$RUNNER_TEMP/prefix"
+      - name: Verify the standard and kvi
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DKVLANG_KVSPACE_INCLUDE_DIRECTORY="$RUNNER_TEMP/prefix/include" \
+            -DKVLANG_KVSPACE_LIB_DIRECTORY="$RUNNER_TEMP/prefix/lib/kvspace"
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+          cmake --install build --prefix "$RUNNER_TEMP/prefix"
+          sh tests/cli_test.sh "$RUNNER_TEMP/prefix/bin/kvi" "$RUNNER_TEMP/installed.shm"
