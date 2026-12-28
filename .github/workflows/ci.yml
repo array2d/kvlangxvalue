@@ -1,13 +1,50 @@
 name: ci
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   standard:
+    name: standard (${{ matrix.image || matrix.system }})
     runs-on: ${{ matrix.system }}
+    container: ${{ matrix.image }}
     strategy:
+      fail-fast: false
       matrix:
-        system: [ubuntu-latest, macos-latest]
+        include:
+          - system: ubuntu-latest
+            image: ubuntu:20.04
+          - system: macos-latest
+    defaults:
+      run:
+        shell: bash
     steps:
+      - name: Prepare Ubuntu 20.04 and Rust
+        if: runner.os == 'Linux'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          source /etc/os-release
+          echo "$PRETTY_NAME / $(getconf GNU_LIBC_VERSION)"
+          test "$ID" = ubuntu
+          test "$VERSION_ID" = 20.04
+          test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.31"
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git unzip xz-utils zstd
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+        if: runner.os == 'Linux'
+        with:
+          enable-cache: false
+      - name: Install Python and CMake in the Ubuntu container
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          uv venv --managed-python --python 3.12 "$RUNNER_TEMP/tools"
+          uv pip install --python "$RUNNER_TEMP/tools/bin/python" cmake==3.31.6
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
       - name: Build the pinned KVSpace library
         run: |
           set -euo pipefail
@@ -59,7 +96,16 @@ jobs:
           cp README.md LICENSE "$package/"
           tar -czf "$package.tar.gz" "$package"
           tar -xzf "$package.tar.gz" -C "$RUNNER_TEMP"
-          python3 tests/terminal.py "$RUNNER_TEMP/$package/bin/kvi"
+          unpacked="$RUNNER_TEMP/$package"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            for binary in "$unpacked/bin/kvi" "$unpacked/lib/libkvlang_xvalue.so" "$unpacked/lib/kvspace/libkvspace.so"; do
+              required=$(readelf --version-info "$binary" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+              echo "$binary requires $required"
+              dpkg --compare-versions "${required#GLIBC_}" le 2.31
+            done
+            ldd "$unpacked/bin/kvi"
+          fi
+          python3 tests/terminal.py "$unpacked/bin/kvi"
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
