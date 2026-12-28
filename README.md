@@ -42,7 +42,9 @@ kvi newT '/slots/@[2]int32:2,-1' int64 9
 kvi list /slots/
 ```
 
-`kvi readT /answer` prints `int64` and `42` separated by a tab. Run `kvi` without arguments to browse the store. Use `j` and `k` to move, Enter to expand or collapse a directory, `r` to refresh, and `q` to quit.
+`kvi readT /answer` prints `int64` and `42` separated by a tab. Directory paths must end in `/`. For example, `kvi list /slots` exits with status 2 and suggests `kvi list /slots/`. The value `/slots` and the directory `/slots/` can coexist.
+
+Run `kvi` without arguments to browse the store. Use `j` and `k` to move, Enter to expand or collapse a directory, `r` to refresh, and `q` to quit.
 
 ## How a value is stored
 

@@ -66,6 +66,22 @@ check_exit "未知命令" 2 $?
 "$CLI" newT /list/'[10]' int8 1 >/dev/null
 "$CLI" newT /list/'[2]' int8 1 >/dev/null
 check_output "字符串键按名称排序" "$(printf '[10]\n[2]\na\nb')" "$("$CLI" list /list/)"
+"$CLI" newT /slots int64 31 >/dev/null
+diagnostic=$(KVSPACE= "$CLI" list /slots 2>&1)
+check_exit "list requires directory suffix before opening a store" 2 $?
+case "$diagnostic" in
+    *"$CLI list /slots/") ;;
+    *) echo "  FAIL missing directory suggestion: $diagnostic"; failures=$((failures + 1)) ;;
+esac
+diagnostic=$("$CLI" list '/two words' 2>&1)
+check_exit "directory with spaces" 2 $?
+case "$diagnostic" in
+    *"list '/two words/'") ;;
+    *) echo "  FAIL unquoted directory suggestion: $diagnostic"; failures=$((failures + 1)) ;;
+esac
+"$CLI" list / >/dev/null
+check_exit "root is already a directory" 0 $?
+check_output "same-name value" "int64	31" "$("$CLI" readT /slots)"
 "$CLI" newT '/slots/@[2]int32:10,0' int8 10 >/dev/null
 "$CLI" newT '/slots/@[2]int32:2,0' int8 2 >/dev/null
 "$CLI" newT '/slots/@[2]int32:2,-1' int8 3 >/dev/null
