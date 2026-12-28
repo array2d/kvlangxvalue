@@ -31,8 +31,9 @@ jobs:
           test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.31"
           apt-get update
           apt-get install -y --no-install-recommends build-essential ca-certificates curl git unzip xz-utils zstd
-          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup"
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | HOME=/root sh -s -- -y --profile minimal --no-modify-path
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v7
         if: runner.os == 'Linux'
